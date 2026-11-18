@@ -98,11 +98,6 @@ class MeetingVoteDto {
   deny!: number;
 
   @IsOptional()
-  @IsInt()
-  @Min(0)
-  abstain?: number;
-
-  @IsOptional()
   @IsString()
   notes?: string;
 

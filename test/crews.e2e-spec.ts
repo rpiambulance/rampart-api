@@ -2973,6 +2973,7 @@ describe('Night crews engine (e2e)', () => {
       await record({
         approve: 5,
         deny: 0,
+        // The committee does not abstain, so there is no count of it to keep.
         abstain: 1,
         notes: 'Oct meeting',
       }).expect(201);
@@ -2981,7 +2982,7 @@ describe('Night crews engine (e2e)', () => {
       expect(decided.meetingVote).toMatchObject({
         approve: 5,
         deny: 0,
-        abstain: 1,
+        abstain: 0,
         notes: 'Oct meeting',
         recordedById: chair,
       });
@@ -2996,7 +2997,6 @@ describe('Night crews engine (e2e)', () => {
       expect(logged?.diff).toMatchObject({
         approve: 5,
         deny: 0,
-        abstain: 1,
         passed: true,
       });
     });
@@ -3041,7 +3041,7 @@ describe('Night crews engine (e2e)', () => {
     });
 
     it('refuses what no meeting could have decided', async () => {
-      await record({ approve: 0, deny: 0, abstain: 3 }).expect(400);
+      await record({ approve: 0, deny: 0 }).expect(400);
       await record({
         approve: 3,
         deny: 0,

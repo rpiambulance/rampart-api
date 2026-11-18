@@ -674,7 +674,6 @@ export class PromotionsService {
       meetingDate: string;
       approve: number;
       deny: number;
-      abstain?: number;
       notes?: string;
       approveAsCaptain?: boolean;
     },
@@ -695,7 +694,6 @@ export class PromotionsService {
     if (input.meetingDate > nyNow().dateStr) {
       throw new BadRequestException('The meeting has not happened yet');
     }
-    const abstain = input.abstain ?? 0;
     if (input.approve + input.deny === 0) {
       throw new BadRequestException(
         'Nobody voted for or against it, so there is nothing to record',
@@ -716,7 +714,6 @@ export class PromotionsService {
         meetingDate: toDbDate(input.meetingDate),
         approve: input.approve,
         deny: input.deny,
-        abstain,
         notes: input.notes?.trim() || null,
         recordedById: auth.memberId,
       },
@@ -730,14 +727,11 @@ export class PromotionsService {
         meetingDate: input.meetingDate,
         approve: input.approve,
         deny: input.deny,
-        abstain,
         passed,
       },
     );
 
-    const tally = `${input.approve} for, ${input.deny} against${
-      abstain ? `, ${abstain} abstaining` : ''
-    }`;
+    const tally = `${input.approve} for, ${input.deny} against`;
     if (!passed) {
       await this.prisma.promotionRequest.update({
         where: { id: requestId },
