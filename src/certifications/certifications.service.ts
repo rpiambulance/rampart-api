@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -21,12 +22,52 @@ import { StorageService } from '../storage/storage.service';
 import type { FieldRequirement } from '../generated/prisma/enums';
 import type { Prisma } from '../generated/prisma/client';
 import { displayName } from '../common/name';
+import { isPdf, PDF_ONLY_MESSAGE } from './document-format';
 
 /**
  * What a verification task is about, so that one officer's decision closes
  * the copy sitting in every other officer's inbox.
  */
 const CERT_TASK_SUBJECT = 'MemberCertification';
+
+/**
+ * How long after one submission of a certification another of the same type
+ * looks like a second go at the same thing rather than a renewal.
+ *
+ * Renewals come a year or two apart; a resubmission a few days later is
+ * usually somebody who did not see the first one land, or a double press.
+ */
+export const RECENT_SUBMISSION_DAYS = 30;
+
+/**
+ * A submission already on file that a new one looks like a repeat of.
+ *
+ * IDENTICAL: the same certification, number and dates and all. RECENT: the
+ * same type, submitted within RECENT_SUBMISSION_DAYS. A rejected one counts
+ * as neither — sending it again is what a rejection asks for.
+ */
+export interface PossibleDuplicate {
+  kind: 'IDENTICAL' | 'RECENT';
+  id: number;
+  typeName: string;
+  status: 'PENDING_VERIFICATION' | 'VERIFIED';
+  identifier: string | null;
+  issuedAt: string | null;
+  expiresAt: string | null;
+  submittedAt: string;
+}
+
+/** Card numbers as typed: case, spaces and dashes vary between attempts. */
+function sameIdentifier(a: string | null, b: string | null): boolean {
+  const norm = (v: string | null) =>
+    (v ?? '').replace(/[\s-]/g, '').toUpperCase();
+  return norm(a) === norm(b);
+}
+
+/** A date column as the calendar day it holds, or null. */
+function dayOf(d: Date | null): string | null {
+  return d ? d.toISOString().slice(0, 10) : null;
+}
 
 /**
  * One credential the nightly check would change, and why.
@@ -271,6 +312,11 @@ export class CertificationsService {
       identifier?: string;
       issuedAt?: string;
       expiresAt?: string;
+      /**
+       * Submit even though it looks like one already on file. Without it,
+       * a likely repeat is answered with a 409 listing what it repeats.
+       */
+      acknowledgeDuplicates?: boolean;
     },
     /**
      * Set when an officer enters this on a member's behalf. It lands verified
@@ -323,6 +369,28 @@ export class CertificationsService {
     if (type.expiresAtField === 'HIDDEN') expiresAt = null;
     if (type.issuedAtField === 'HIDDEN') issuedAtValue = undefined;
 
+    // Warned, not refused: a second card of the same type in a month is
+    // occasionally right (a replacement for a lost one, a correction), and
+    // the person submitting is the one who knows.
+    const duplicates = await this.possibleDuplicates(memberId, type, {
+      identifier: kept.identifier ?? null,
+      issuedAt: issuedAtValue ? new Date(issuedAtValue) : null,
+      expiresAt,
+    });
+    if (duplicates.length && !input.acknowledgeDuplicates) {
+      const identical = duplicates.some((d) => d.kind === 'IDENTICAL');
+      throw new ConflictException({
+        code: 'POSSIBLE_DUPLICATE',
+        message: identical
+          ? `This ${type.name} is already on file with the same number and dates. ` +
+            'Submit it again only if that one is wrong or missing something.'
+          : `A ${type.name} was already submitted in the last ` +
+            `${RECENT_SUBMISSION_DAYS} days. Submit another only if it is a ` +
+            'different card or replaces that one.',
+        duplicates,
+      });
+    }
+
     const created = await this.prisma.memberCertification.create({
       data: {
         memberId,
@@ -367,7 +435,12 @@ export class CertificationsService {
           body:
             `${who} submitted ${type.name}` +
             `${created.identifier ? ` (${created.identifier})` : ''} for ` +
-            'verification. Whoever gets to it first closes this for everyone.',
+            'verification. Whoever gets to it first closes this for everyone.' +
+            // They were told it looked like a repeat and sent it anyway:
+            // worth knowing before approving a second copy.
+            (duplicates.length
+              ? ' They were warned it looked like one already on file and submitted it anyway.'
+              : ''),
           task: {
             actionLabel: 'Review certifications',
             actionUrl: '/admin/certifications',
@@ -379,10 +452,62 @@ export class CertificationsService {
     return created;
   }
 
+  /**
+   * Submissions already on file that a new one looks like a repeat of.
+   *
+   * Identical needs something to be identical in: a type that asks for no
+   * number and no dates would make every submission of it match every other,
+   * and the recent check already covers that case.
+   */
+  private async possibleDuplicates(
+    memberId: number,
+    type: { id: number; name: string },
+    next: {
+      identifier: string | null;
+      issuedAt: Date | null;
+      expiresAt: Date | null;
+    },
+  ): Promise<PossibleDuplicate[]> {
+    const onFile = await this.prisma.memberCertification.findMany({
+      where: {
+        memberId,
+        typeId: type.id,
+        status: { in: ['PENDING_VERIFICATION', 'VERIFIED'] },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    const hasDetail = Boolean(
+      next.identifier?.trim() || next.issuedAt || next.expiresAt,
+    );
+    const since = new Date(Date.now() - RECENT_SUBMISSION_DAYS * 86_400_000);
+    const found: PossibleDuplicate[] = [];
+    for (const cert of onFile) {
+      const identical =
+        hasDetail &&
+        sameIdentifier(cert.identifier, next.identifier) &&
+        dayOf(cert.issuedAt) === dayOf(next.issuedAt) &&
+        dayOf(cert.expiresAt) === dayOf(next.expiresAt);
+      const recent = cert.createdAt >= since;
+      if (!identical && !recent) continue;
+      found.push({
+        kind: identical ? 'IDENTICAL' : 'RECENT',
+        id: cert.id,
+        typeName: type.name,
+        status: cert.status as PossibleDuplicate['status'],
+        identifier: cert.identifier,
+        issuedAt: dayOf(cert.issuedAt),
+        expiresAt: dayOf(cert.expiresAt),
+        submittedAt: cert.createdAt.toISOString(),
+      });
+    }
+    return found;
+  }
+
   async attachDocument(
     memberId: number,
     certificationId: number,
-    file: { originalname: string; mimetype: string; buffer: Buffer },
+    file:
+      { originalname: string; mimetype: string; buffer: Buffer } | undefined,
     opts: { asOfficer?: boolean } = {},
   ) {
     const cert = await this.prisma.memberCertification.findUnique({
@@ -392,17 +517,23 @@ export class CertificationsService {
     if (cert.memberId !== memberId && !opts.asOfficer) {
       throw new ForbiddenException('Not your certification');
     }
+    if (!file?.buffer?.length) {
+      throw new BadRequestException('No file was attached');
+    }
+    if (!isPdf(file.buffer)) throw new BadRequestException(PDF_ONLY_MESSAGE);
     const storageKey = this.storage.newKey(
       `certs/${cert.memberId}`,
       file.originalname,
     );
-    await this.storage.put(storageKey, file.buffer, file.mimetype);
+    // Stored as what it is, not as what the picker guessed: some send a PDF
+    // as application/octet-stream, and the viewer opens by content type.
+    await this.storage.put(storageKey, file.buffer, 'application/pdf');
     return this.prisma.certificationDocument.create({
       data: {
         certificationId,
         storageKey,
         fileName: file.originalname,
-        contentType: file.mimetype,
+        contentType: 'application/pdf',
         sizeBytes: file.buffer.length,
       },
     });

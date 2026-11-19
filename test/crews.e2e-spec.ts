@@ -910,6 +910,140 @@ describe('Night crews engine (e2e)', () => {
         .send({ typeId: 999999 })
         .expect(404);
     });
+
+    describe('a second submission of the same thing', () => {
+      // Somebody of their own, so another test's certifications cannot
+      // look like repeats of these.
+      let member: number;
+      let cpr: number;
+      beforeAll(async () => {
+        member = await createMember('Repeat', []);
+        cpr = await cprTypeId();
+      });
+      afterEach(async () => {
+        await prisma.memberCertification.deleteMany({
+          where: { memberId: member },
+        });
+      });
+      const submit = (body: Record<string, unknown>) =>
+        request(app.getHttpServer())
+          .post('/v1/certifications')
+          .set(as(member))
+          .send({ typeId: cpr, ...body });
+
+      it('warns about an identical one, and takes it when told to', async () => {
+        const card = {
+          identifier: 'CPR-77 12',
+          issuedAt: '2026-01-15',
+          expiresAt: '2028-01-15',
+        };
+        const first = await submit(card).expect(201);
+        // Typed differently, the same card.
+        const again = await submit({ ...card, identifier: 'cpr 7712' }).expect(
+          409,
+        );
+        expect(again.body.code).toBe('POSSIBLE_DUPLICATE');
+        expect(again.body.duplicates).toEqual([
+          expect.objectContaining({
+            kind: 'IDENTICAL',
+            id: first.body.id,
+            expiresAt: '2028-01-15',
+          }),
+        ]);
+        expect(
+          await prisma.memberCertification.count({
+            where: { memberId: member },
+          }),
+        ).toBe(1);
+
+        await submit({ ...card, acknowledgeDuplicates: true }).expect(201);
+        expect(
+          await prisma.memberCertification.count({
+            where: { memberId: member },
+          }),
+        ).toBe(2);
+      });
+
+      it('warns about the same type submitted recently, even with other dates', async () => {
+        await submit({ issuedAt: '2026-01-15' }).expect(201);
+        const again = await submit({ issuedAt: '2026-02-20' }).expect(409);
+        expect(again.body.duplicates).toEqual([
+          expect.objectContaining({ kind: 'RECENT' }),
+        ]);
+      });
+
+      it('lets an old renewal through, and a resubmission of a rejected one', async () => {
+        const old = await submit({ issuedAt: '2024-01-15' }).expect(201);
+        await prisma.memberCertification.update({
+          where: { id: old.body.id },
+          data: { createdAt: new Date('2024-01-20') },
+        });
+        const renewal = await submit({ issuedAt: '2026-01-15' }).expect(201);
+
+        await prisma.memberCertification.update({
+          where: { id: renewal.body.id },
+          data: { status: 'REJECTED', rejectionReason: 'Blurry' },
+        });
+        await submit({ issuedAt: '2026-01-15' }).expect(201);
+      });
+
+      it('warns an officer entering one for somebody too', async () => {
+        await submit({ issuedAt: '2026-01-15' }).expect(201);
+        await request(app.getHttpServer())
+          .post(`/v1/certifications/member/${member}`)
+          .set({
+            'x-test-member-id': String(alice),
+            'x-test-permissions': 'certs:verify',
+          })
+          .send({ typeId: cpr, issuedAt: '2026-01-15' })
+          .expect(409);
+      });
+    });
+
+    describe('files', () => {
+      let certId: number;
+      beforeAll(async () => {
+        certId = (
+          await prisma.memberCertification.create({
+            data: { memberId: bob, typeId: await cprTypeId() },
+          })
+        ).id;
+      });
+      afterAll(async () => {
+        await prisma.memberCertification.deleteMany({ where: { id: certId } });
+      });
+      const attach = (body: Buffer, name: string) =>
+        request(app.getHttpServer())
+          .post(`/v1/certifications/${certId}/documents`)
+          .set(as(bob))
+          .attach('file', body, name);
+
+      it('takes a PDF, and stores it as one', async () => {
+        const res = await attach(
+          Buffer.from(`%PDF-1.7\n% card ${stamp}\n%%EOF\n`),
+          'cpr.pdf',
+        ).expect(201);
+        expect(res.body.contentType).toBe('application/pdf');
+        await request(app.getHttpServer())
+          .delete(`/v1/certifications/documents/${res.body.id}`)
+          .set(as(bob))
+          .expect(200);
+      });
+
+      it('refuses a photo, even one named like a PDF', async () => {
+        const jpeg = Buffer.from([
+          0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46,
+        ]);
+        const res = await attach(jpeg, 'cpr.pdf').expect(400);
+        expect(res.body.message).toMatch(/must be PDFs/);
+        await attach(jpeg, 'cpr.jpg').expect(400);
+        expect(
+          await prisma.certificationDocument.count({
+            where: { certificationId: certId },
+          }),
+        ).toBe(0);
+      });
+    });
   });
 
   describe('scheduler bulk operations', () => {

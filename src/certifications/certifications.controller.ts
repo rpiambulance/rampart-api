@@ -230,6 +230,11 @@ class SubmitCertDto {
   @IsOptional()
   @IsDateString()
   expiresAt?: string;
+
+  /** Submit past the warning that it looks like one already on file. */
+  @IsOptional()
+  @IsBoolean()
+  acknowledgeDuplicates?: boolean;
 }
 
 function requireMember(auth: AuthContext): number {
@@ -399,7 +404,7 @@ export class CertificationsController {
   upload(
     @CurrentAuth() auth: AuthContext,
     @Param('id', ParseIntPipe) id: number,
-    @UploadedFile() file: Express.Multer.File,
+    @UploadedFile() file: Express.Multer.File | undefined,
   ) {
     // Whoever verifies certifications may attach to anyone's: they are often
     // the one holding the card, and entering it on a member's behalf without
