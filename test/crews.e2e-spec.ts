@@ -396,6 +396,27 @@ describe('Night crews engine (e2e)', () => {
       }
     });
 
+    it('never offers Observer, even to somebody without it', async () => {
+      // Made directly, so not given Observer the way joining would: the
+      // same position as a member whose Observer was revoked.
+      const without = await createMember('NoObserver', []);
+      const observer = await prisma.credentialType.findUniqueOrThrow({
+        where: { key: 'O' },
+      });
+      const promotions = app.get(PromotionsService);
+      const offered = await promotions.eligibleRequests(without);
+      expect(offered.map((r) => r.key)).not.toContain('O');
+
+      await request(app.getHttpServer())
+        .post('/v1/promotions/requests')
+        .set(as(without))
+        .send({ credentialTypeId: observer.id })
+        .expect(400);
+      expect(
+        await prisma.promotionRequest.count({ where: { memberId: without } }),
+      ).toBe(0);
+    });
+
     it('counts a prerequisite as met when held via a higher credential', async () => {
       const credentials = app.get(CredentialsService);
       const ccT = await prisma.credentialType.findUniqueOrThrow({

@@ -9,6 +9,7 @@ import { AuditService } from '../audit/audit.service';
 import type { AuthContext } from '../auth/auth-context';
 import { CredentialGraphService } from '../credentials/credential-graph.service';
 import { CredentialsService } from '../credentials/credentials.service';
+import { OBSERVER_KEY } from '../credentials/observer';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PERMISSIONS } from '../permissions/catalog';
 import { PrismaService } from '../prisma/prisma.service';
@@ -48,10 +49,20 @@ export class PromotionsService {
     return [...new Set(assignments.map((a) => a.memberId))];
   }
 
-  /** Credential types the member can currently request. */
+  /**
+   * Credential types the member can currently request.
+   *
+   * Never Observer. Every member is given it on joining, so it is not
+   * something to be promoted to; somebody without it has had it revoked,
+   * and getting it back is an officer's call, not a request.
+   */
   async eligibleRequests(memberId: number) {
     const types = await this.prisma.credentialType.findMany({
-      where: { active: true, grantMethod: 'PROMOTION' },
+      where: {
+        active: true,
+        grantMethod: 'PROMOTION',
+        key: { not: OBSERVER_KEY },
+      },
       include: { prerequisites: { include: { requiresType: true } } },
     });
     const held = await this.graph.heldKeys(memberId);
